@@ -261,9 +261,25 @@ counts against live, and drops the container. The live DB is only ever read
 (`SELECT count(*)`), so this is safe to run on prod at any time. Exits
 non-zero — and says why — if the dump does not restore or comes back short.
 
-Scheduled weekly by `family-onprem-restore-drill.timer` (Sun 04:30, after the
-6-hourly backup so it always drills a fresh dump). Install it the same way as
-the backup units above:
+**Short against what:** live as it was when the dump was taken, not as it is
+when the drill runs. The stamp in the dump's name (`db-YYYYMMDD-HHMMSS`, this
+host's local time) gives the moment, and only live rows whose `created_at` is
+not later are counted; the output shows both figures (`live=2568 (2690 now)`).
+Until 2026-12-07 it counted live at drill time, so the weekly auto-shuffle
+(122 `task_assignments` at 00:25 on Sundays, between the 00:00 dump and the
+04:30 drill) made a healthy backup fail every week. A dump whose name has no
+stamp is compared with live as it is now, and the output says so: keep the
+name when copying one.
+
+**A failed run is mailed** to `ALERT_EMAIL` through Resend, like the health
+check, with the script's own FAIL lines. Nothing else watches this unit (user
+units on .91 are in no monitoring), and before this the weekly failure above
+went unseen for at least five weeks. `ALERT_EMAIL= ./scripts/restore-drill.sh`
+runs it by hand without mailing.
+
+Scheduled weekly by `family-onprem-restore-drill.timer` (Sun 04:30, so it
+drills that night's 00:00 dump). Install it the same way as the backup units
+above:
 
 ```bash
 systemctl --user enable --now family-onprem-restore-drill.timer

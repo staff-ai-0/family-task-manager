@@ -219,6 +219,12 @@ jobs:
         run: bash scripts/tests/backup-uploads-skip.test.sh
       - name: Backup mirror script (immutability, freshness, prune)
         run: bash scripts/tests/backup-mirror-pull.test.sh
+      # The restore drill must compare the restored copy with live as it was
+      # at the dump's moment, and mail a failure. Runs the real script against
+      # a throwaway Postgres (the runner image ships one); REQUIRE_POSTGRES
+      # turns "no Postgres here" into a failure instead of a skip.
+      - name: Restore drill (compares at the dump's moment, alerts on failure)
+        run: REQUIRE_POSTGRES=1 bash scripts/tests/restore-drill.test.sh
 
   # Nothing was watching the dependency pins or scanning for committed secrets.
   # This repo handles PayPal, LiteLLM, SMTP and OAuth credentials, and shipped
