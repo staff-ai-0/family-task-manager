@@ -3,15 +3,19 @@
 # Restore drill — prove the newest backup can actually be restored.
 #
 # Restores the newest scheduled dump into a THROWAWAY postgres container and
-# compares it against the live database. The live DB is only ever read
-# (SELECT count(*)); nothing here can write to it. Safe to run on prod, and
-# meant to be: a backup nobody has restored is not a backup.
+# compares it against the live database as it was when the dump was taken. The
+# live DB is only ever read (SELECT count(*)); nothing here can write to it.
+# Safe to run on prod, and meant to be: a backup nobody has restored is not a
+# backup.
 #
 #   ./scripts/restore-drill.sh                 # newest dump in backups/scheduled
 #   ./scripts/restore-drill.sh <dump.sql.gz>   # a specific one
 #
 # Exits non-zero if the restore errors, if the schema comes back smaller than
 # live, or if any compared table is short by more than DRIFT_TOLERANCE rows.
+# A failed run is mailed (Resend, RESEND_API_KEY and ALERT_EMAIL from .env, as
+# check-app-health-onprem.sh does); `ALERT_EMAIL= ./scripts/restore-drill.sh`
+# runs it without mailing.
 #
 # Why this exists: restore-db.sh pre-created a hardcoded `jarvis_mcp` role
 # because the 2026-07-07 drill hit it. The monitoring stack later added
@@ -21,17 +25,26 @@
 # back on the missing role). This script is what makes that regression loud.
 #
 # Env overrides: APP_DIR, COMPOSE_FILE, COMPOSE_CMD, PG_SERVICE, PG_IMAGE,
-#                LIVE_DB_CONTAINER, DRIFT_TOLERANCE, KEEP_CONTAINER=1
+#                LIVE_DB_CONTAINER, DRIFT_TOLERANCE, KEEP_CONTAINER=1,
+#                RESEND_API_KEY, ALERT_EMAIL
 #
 set -uo pipefail
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 
 APP_DIR="${APP_DIR:-/home/jc/family-task-manager}"
 PG_IMAGE="${PG_IMAGE:-docker.io/library/postgres:15-alpine}"
 LIVE_DB_CONTAINER="${LIVE_DB_CONTAINER:-family_onprem_db}"
 DRILL_CONTAINER="${DRILL_CONTAINER:-family_restore_drill}"
-# Live rows can legitimately be added between the dump and the drill, so the
-# restored copy is allowed to be BEHIND live by a little. It is never allowed
-# to be ahead, and a table that comes back empty is always a failure.
+# The restored copy is compared with live AS IT WAS WHEN THE DUMP WAS TAKEN:
+# only the live rows whose created_at is not later than the stamp in the dump's
+# name are counted. Counting live as it is at drill time made rows added since
+# the dump look like a shortfall: the weekly auto-shuffle creates a hundred-odd
+# task_assignments 25 minutes after the midnight dump, and the 04:30 drill
+# failed every Sunday on a healthy backup ("short by 122 rows").
+# What the tolerance is left for: a row committed after the dump by a
+# transaction that began before it. A table that had rows then and comes back
+# empty is always a failure.
 DRIFT_TOLERANCE="${DRIFT_TOLERANCE:-25}"
 
 cd "$APP_DIR" || { echo "[drill] cannot cd to $APP_DIR" >&2; exit 1; }
@@ -42,6 +55,50 @@ env_get() {
     v="${v%\"}"; v="${v#\"}"
     echo "$v"
 }
+
+# ── Tell someone when it fails ──────────────────────────────────────
+# The drill runs from a weekly timer and nothing watches that unit: it failed
+# every Sunday for at least five weeks (to 2026-12-06) and the journal was the
+# only record. So the script runs itself once more as a child, keeps what the
+# child printed, and on a non-zero exit mails the child's own FAIL lines. Only
+# lines this script wrote go in the mail, never psql's (they can quote a row).
+if [[ -z "${DRILL_CHILD:-}" ]]; then
+    RUN_LOG="$(mktemp)"
+    DRILL_CHILD=1 bash "$SELF" ${1+"$@"} 2>&1 | tee "$RUN_LOG"
+    RC=${PIPESTATUS[0]}
+    if (( RC != 0 )); then
+        # `-` and not `:-`: an empty value in the environment means "do not mail".
+        RESEND_API_KEY="${RESEND_API_KEY-$(env_get RESEND_API_KEY)}"
+        ALERT_EMAIL="${ALERT_EMAIL-$(env_get ALERT_EMAIL)}"
+        if [[ -z "$RESEND_API_KEY" || -z "$ALERT_EMAIL" ]]; then
+            echo "[drill] alert not sent (RESEND_API_KEY or ALERT_EMAIL is not set)" >&2
+        else
+            json_str() {
+                local s="$1"
+                s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\t'/ }"
+                printf '%s' "$s"
+            }
+            WHY="$(grep -E '^\[drill\].*(FAIL|dump +:|taken +:)' "$RUN_LOG" | head -14)"
+            TEXT="The backup restore drill failed on $(hostname).
+
+${WHY:-It stopped before it could say why.}
+
+Run it again:  cd ${APP_DIR} && ./scripts/restore-drill.sh
+Full output:   journalctl --user -u family-onprem-restore-drill.service -n 60"
+            if curl -s -o /dev/null --max-time 20 -X POST "https://api.resend.com/emails" \
+                    -H "Authorization: Bearer ${RESEND_API_KEY}" \
+                    -H "Content-Type: application/json" \
+                    -d "{\"from\":\"Family Task Manager Health <alerts@agent-ia.mx>\",\"to\":[\"$(json_str "$ALERT_EMAIL")\"],\"subject\":\"[ALERT] family-task-manager restore drill FAILED\",\"text\":\"$(json_str "$TEXT")\"}"; then
+                echo "[drill] alert mailed to ALERT_EMAIL"
+            else
+                echo "[drill] WARN: the alert could not be sent" >&2
+            fi
+        fi
+    fi
+    rm -f "$RUN_LOG"
+    exit "$RC"
+fi
+
 POSTGRES_USER="${POSTGRES_USER:-$(env_get POSTGRES_USER)}"
 POSTGRES_DB="${POSTGRES_DB:-$(env_get POSTGRES_DB)}"
 
@@ -64,7 +121,22 @@ if [[ "$_base" == db-* ]]; then
     done
 fi
 
+# The moment the dump was taken: backup-db.sh puts it in the name, in this
+# host's local time, before it starts pg_dump. GNU date first, then BSD date.
+DUMP_EPOCH=""; DUMP_TAKEN=""
+_stamp='^db-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})\.'
+if [[ "$_base" =~ $_stamp ]]; then
+    DUMP_TAKEN="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}:${BASH_REMATCH[6]}"
+    DUMP_EPOCH="$(date -d "$DUMP_TAKEN" +%s 2>/dev/null || date -j -f '%Y-%m-%d %H:%M:%S' "$DUMP_TAKEN" +%s 2>/dev/null || true)"
+    [[ "$DUMP_EPOCH" =~ ^[0-9]+$ ]] || DUMP_EPOCH=""
+fi
+
 echo "[drill] dump    : $DUMP ($(du -h "$DUMP" | cut -f1))"
+if [[ -n "$DUMP_EPOCH" ]]; then
+    echo "[drill] taken   : $DUMP_TAKEN (live is counted as it was then)"
+else
+    echo "[drill] taken   : unknown, the name has no db-YYYYMMDD-HHMMSS stamp: live is counted as it is now"
+fi
 echo "[drill] globals : ${GLOBALS:-<none — pre-2026-08-04 backup, roles will be derived>}"
 
 cleanup() {
@@ -190,10 +262,21 @@ fi
 FAILED=0
 for t in users families task_assignments budget_transactions cash_transactions subscription_plans; do
     R="$(drill_q -tAc "SELECT count(*) FROM ${t}" 2>/dev/null | tr -d '[:space:]')"
-    L="$(live_q  -tAc "SELECT count(*) FROM ${t}" 2>/dev/null | tr -d '[:space:]')"
+    L_NOW="$(live_q -tAc "SELECT count(*) FROM ${t}" 2>/dev/null | tr -d '[:space:]')"
+    # Live as it was when the dump was taken. A table with no created_at (the
+    # query fails) keeps the count of now.
+    L="$L_NOW"
+    if [[ -n "$DUMP_EPOCH" && -n "$L_NOW" ]]; then
+        L_THEN="$(live_q -tAc "SELECT count(*) FROM ${t} WHERE created_at <= to_timestamp(${DUMP_EPOCH})" 2>/dev/null | tr -d '[:space:]')"
+        [[ -n "$L_THEN" ]] && L="$L_THEN"
+    fi
     [[ -z "$R" ]] && R=missing
     [[ -z "$L" ]] && L=missing
-    printf '[drill] %-22s restored=%-8s live=%s\n' "$t" "$R" "$L"
+    if [[ "$L" != "$L_NOW" ]]; then
+        printf '[drill] %-22s restored=%-8s live=%-8s (%s now)\n' "$t" "$R" "$L" "$L_NOW"
+    else
+        printf '[drill] %-22s restored=%-8s live=%s\n' "$t" "$R" "$L"
+    fi
     if [[ "$R" == "missing" ]]; then
         echo "[drill]   ^ FAIL: table absent from the restored copy" >&2; FAILED=1; continue
     fi
